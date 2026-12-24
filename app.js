@@ -130,6 +130,10 @@ function calcPsn(input) {
 
 function calcOsn(input) {
   const { income, expenses, status } = input;
+  if (status === 'fiz') {
+    return { key: 'osn', title: 'ОСН (общая система)', eligible: false, tax: null, net: null,
+      reasons: ['доступно только ИП или ООО - физлицу без регистрации нужно оформить ИП или стать самозанятым'] };
+  }
   const insurance = status === 'ip' ? insuranceFor(income - expenses, false) : 0;
   const base = Math.max(0, income - expenses - insurance); // взносы ИП - профвычет по НДФЛ (ст. 221 НК РФ)
   const vat = income * CONST.osn.vat; // упрощённо, без вычета входящего НДС
