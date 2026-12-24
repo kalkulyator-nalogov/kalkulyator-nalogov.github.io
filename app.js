@@ -11,7 +11,7 @@ const CONST = {
     vatFreeLimit: 20000000,   // без НДС, если доход не превышает эту сумму (2026, снижен с 60 млн)
     vatSpecial1: { upTo: 272500000, rate: 0.05 },
     vatSpecial2: { upTo: 490500000, rate: 0.07 },
-    vatGeneral: 0.20,
+    vatGeneral: 0.22,         // ст. 164 п. 3 НК РФ
     minTaxRate: 0.01,         // минимальный налог УСН "доходы минус расходы"
     staffLimit: 130
   },
@@ -21,9 +21,9 @@ const CONST = {
     excludedTypes: ['Охранные услуги'] // единственное реально исключённое направление с 2026; розница и грузоперевозки СОХРАНЕНЫ (поправка не прошла второе чтение)
   },
   osn: {
-    ndflLow: { upTo: 5000000, rate: 0.13 },
-    ndflHigh: 0.15,
-    vat: 0.20,
+    // ст. 224 п. 1 НК РФ: прогрессивная шкала, [верхняя граница базы, ставка]
+    ndfl: [[2400000, 0.13], [5000000, 0.15], [20000000, 0.18], [50000000, 0.20], [Infinity, 0.22]],
+    vat: 0.22,
     profitTaxOOO: 0.25 // налог на прибыль ООО (справочно, для статуса ИП не применяется)
   },
   insurance: { fixed: 57390, extraRate: 0.01, extraThreshold: 300000, extraCap: 321818 }
@@ -46,8 +46,10 @@ function calcNPD(input) {
   };
 }
 
-function insuranceFor(income, hasStaff) {
-  const extra = Math.min(Math.max(0, income - CONST.insurance.extraThreshold) * CONST.insurance.extraRate, CONST.insurance.extraCap);
+// base - доход по правилам режима (ст. 430 п. 9 НК РФ): на УСН «доходы» весь доход,
+// на «доходы минус расходы» и ОСН - за вычетом расходов
+function insuranceFor(base, hasStaff) {
+  const extra = Math.min(Math.max(0, base - CONST.insurance.extraThreshold) * CONST.insurance.extraRate, CONST.insurance.extraCap);
   return CONST.insurance.fixed + extra;
 }
 
@@ -85,7 +87,7 @@ function calcUsnDr(input, rateOverride) {
   if (status === 'fiz') reasons.push('доступно только ИП или ООО');
   if (income > CONST.usn.incomeLimit) { eligible = false; reasons.push(`доход выше лимита права на УСН ${fmt(CONST.usn.incomeLimit)}`); }
   const rate = rateOverride || 0.15;
-  const insurance = status === 'ip' ? insuranceFor(income, hasStaff) : 0;
+  const insurance = status === 'ip' ? insuranceFor(income - expenses, hasStaff) : 0;
   const base = Math.max(0, income - expenses - insurance); // взносы ИП - расход (ст. 346.16 НК РФ), уменьшают базу
   let tax = eligible ? base * rate : null;
   const minTax = eligible ? income * CONST.usn.minTaxRate : null;
@@ -128,14 +130,17 @@ function calcPsn(input) {
 
 function calcOsn(input) {
   const { income, expenses, status } = input;
-  const insurance = status === 'ip' ? insuranceFor(income, false) : 0;
+  const insurance = status === 'ip' ? insuranceFor(income - expenses, false) : 0;
   const base = Math.max(0, income - expenses - insurance); // взносы ИП - профвычет по НДФЛ (ст. 221 НК РФ)
   const vat = income * CONST.osn.vat; // упрощённо, без вычета входящего НДС
   let profitTax;
   if (status === 'ip') {
-    const low = Math.min(base, CONST.osn.ndflLow.upTo) * CONST.osn.ndflLow.rate;
-    const high = Math.max(0, base - CONST.osn.ndflLow.upTo) * CONST.osn.ndflHigh;
-    profitTax = low + high;
+    let from = 0;
+    profitTax = 0;
+    for (const [upTo, rate] of CONST.osn.ndfl) {
+      profitTax += Math.max(0, Math.min(base, upTo) - from) * rate;
+      from = upTo;
+    }
   } else {
     profitTax = base * CONST.osn.profitTaxOOO;
   }
@@ -145,8 +150,8 @@ function calcOsn(input) {
     tax: totalTax, insurance, vat: { amount: vat, rate: CONST.osn.vat, kind: 'общая ставка, без учёта вычета входящего НДС' },
     net: income - totalTax,
     note: status === 'ip'
-      ? 'НДФЛ 13% с базы до 5 млн ₽, 15% - с превышения. НДС 20% начислен упрощённо (входящий вычет не учтён - реальная нагрузка обычно ниже). Применяется по умолчанию, если другие режимы недоступны или невыгодны.'
-      : 'Налог на прибыль ООО 25%. НДС 20% начислен упрощённо (входящий вычет не учтён). Применяется по умолчанию, если другие режимы недоступны.'
+      ? 'НДФЛ по шкале: 13% с базы до 2,4 млн ₽, 15% до 5 млн, 18% до 20 млн, 20% до 50 млн, 22% выше. НДС 22% начислен упрощённо (входящий вычет не учтён - реальная нагрузка обычно ниже). Применяется по умолчанию, если другие режимы недоступны или невыгодны.'
+      : 'Налог на прибыль ООО 25%. НДС 22% начислен упрощённо (входящий вычет не учтён). Применяется по умолчанию, если другие режимы недоступны.'
   };
 }
 
@@ -225,7 +230,7 @@ function render() {
   const warn = document.getElementById('warnings');
   const items = [];
   if (input.income > CONST.usn.vatFreeLimit && (input.status === 'ip' || input.status === 'ur')) {
-    items.push(`При доходе выше ${fmt(CONST.usn.vatFreeLimit)} в год на УСН с 2026 года возникает обязанность платить НДС (5-7% по спецставке или 20% на общих основаниях) - это уже учтено в расчёте выше.`);
+    items.push(`При доходе выше ${fmt(CONST.usn.vatFreeLimit)} в год на УСН с 2026 года возникает обязанность платить НДС (5-7% по спецставке или 22% на общих основаниях) - это уже учтено в расчёте выше.`);
   }
   if (input.hasStaff && input.status === 'ip') {
     items.push('С сотрудниками добавляются НДФЛ 13% и страховые взносы с зарплат (в этом калькуляторе не считаются - добавьте отдельно).');
